@@ -336,9 +336,23 @@ spec:
           type: s3_multipart
 ```
 
-With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). When `fileStorage.s3.accessKeyId` is set, it also gives the async processor `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `s3-secret-access-key` key of `secretRef`; otherwise the transform uses the AWS SDK default credential chain, as the gateway does.
+With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). Parameters you set win. Values other than strings are written as JSON in a string, for example:
 
-Batch lines reference media as `s3://bucket/key` or base64 `data:` URLs. The processor rejects, at ingestion, any `s3://` reference into the files bucket outside the batch tenant's folder. References to other buckets are checked only against `allowedBuckets`, and every tenant can read them: never add a bucket there that holds data a tenant must not see.
+```yaml
+        - name: media
+          type: s3_multipart
+          parameters:
+            allowedBuckets: '["batch-files","shared-media"]'
+            maxFileBytes: "26214400"
+```
+
+The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has parameters the transform cannot start with (an unknown name, a value of the wrong type, an empty `allowedBuckets`, a non-http(s) `endpoint`). Without that check the async processor would fail to start, stopping all async dispatch.
+
+When `fileStorage.s3.accessKeyId` is set, the operator also gives the async processor `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `s3-secret-access-key` key of `secretRef`. That is the gateway's own key, with read and write access to the whole files bucket, although the transform only reads objects. Without `accessKeyId`, the transform uses the AWS SDK default credential chain. With workload identity (IRSA, GKE Workload Identity), give the async processor's ServiceAccount the same binding as the gateway's: it is a separate ServiceAccount and does not inherit the gateway's annotations.
+
+Batch lines reference media as `s3://bucket/key` or base64 `data:` URLs. With a batch-gateway processor that includes llm-d/llm-d-batch-gateway#789, an `s3://` reference into the files bucket outside the batch tenant's folder fails the batch at ingestion, and so does a key with a `.` or `..` segment in any bucket. Other buckets are checked only against `allowedBuckets`, and every tenant can read them: never add a bucket there that holds data a tenant must not see.
+
+Before rolling the operator back to a release without this support, remove the `s3_multipart` transform: an older operator renders neither the defaults nor the credentials, and the async processor then fails to start.
 
 ### Step 4: Check Batch Gateway status
 

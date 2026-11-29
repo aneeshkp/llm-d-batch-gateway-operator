@@ -712,6 +712,108 @@ func TestSpecToAsyncHelmValues_S3MultipartKeepsUserParams(t *testing.T) {
 	}
 }
 
+// The file store's region and path style are only defaults: a user's own
+// values, including an explicit false, are kept.
+func TestSpecToAsyncHelmValues_S3MultipartKeepsUserRegionAndPathStyle(t *testing.T) {
+	gw := minimalAsyncGateway()
+	gw.Spec.FileStorage.S3.UsePathStyle = true
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{
+			Name:       "media",
+			Type:       asyncTransformS3Multipart,
+			Parameters: map[string]string{"region": "eu-west-1", "usePathStyle": "false"},
+		}},
+	}
+	ap := specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)
+	params := ap["transformConfig"].(map[string]any)["requestTransforms"].([]any)[0].(map[string]any)["parameters"].(map[string]any)
+
+	if got := params["region"]; got != "eu-west-1" {
+		t.Errorf("region = %v, want the user's value", got)
+	}
+	if got := params["usePathStyle"]; got != false {
+		t.Errorf("usePathStyle = %v (%T), want the user's false", got, got)
+	}
+}
+
+// Each rejected case would stop the async processor at startup: the
+// s3_multipart transform decodes its parameters strictly.
+func TestValidateS3MultipartTransforms(t *testing.T) {
+	tests := []struct {
+		name    string
+		params  map[string]string
+		gcs     bool   // use a GCS file store instead of S3
+		noFiles bool   // no file store at all
+		wantErr string // substring; empty means accepted
+	}{
+		{name: "defaults from the file store"},
+		{name: "extra buckets as a JSON list", params: map[string]string{"allowedBuckets": `["llm-d-batch-gateway","media"]`}},
+		{name: "maxFileBytes as a number", params: map[string]string{"maxFileBytes": "1048576"}},
+		{name: "explicit usePathStyle false", params: map[string]string{"usePathStyle": "false"}},
+		{name: "http endpoint", params: map[string]string{"endpoint": "http://seaweedfs:8333"}},
+		{name: "allowedBuckets as a plain string", params: map[string]string{"allowedBuckets": "llm-d-batch-gateway"}, wantErr: "invalid parameters"},
+		{name: "usePathStyle not a bool", params: map[string]string{"usePathStyle": "yes"}, wantErr: "invalid parameters"},
+		{name: "maxFileBytes with a unit", params: map[string]string{"maxFileBytes": "25MiB"}, wantErr: "invalid parameters"},
+		{name: "unknown parameter", params: map[string]string{"allowedBucket": `["llm-d-batch-gateway"]`}, wantErr: `unknown field "allowedBucket"`},
+		{name: "empty allowedBuckets", params: map[string]string{"allowedBuckets": "[]"}, wantErr: "at least one entry in allowedBuckets"},
+		{name: "empty bucket name", params: map[string]string{"allowedBuckets": `["llm-d-batch-gateway",""]`}, wantErr: "entries must be non-empty"},
+		{name: "negative maxFileBytes", params: map[string]string{"maxFileBytes": "-1"}, wantErr: "maxFileBytes must be between"},
+		{name: "endpoint without a scheme", params: map[string]string{"endpoint": "seaweedfs:8333"}, wantErr: "endpoint must be an http(s) URL"},
+		{name: "endpoint with another scheme", params: map[string]string{"endpoint": "ftp://seaweedfs"}, wantErr: "endpoint must be an http(s) URL"},
+		{name: "GCS file store", gcs: true, params: map[string]string{"endpoint": "http://seaweedfs:8333", "region": "us-east-1", "allowedBuckets": `["shared"]`}, wantErr: "requires spec.fileStorage.s3"},
+		{name: "no file store", noFiles: true, wantErr: "requires spec.fileStorage.s3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := minimalAsyncGateway()
+			switch {
+			case tt.gcs:
+				gw.Spec.FileStorage = &batchv1alpha1.FileStorageSpec{GCS: &batchv1alpha1.GCSStorageSpec{Bucket: "files"}}
+			case tt.noFiles:
+				gw.Spec.FileStorage = nil
+			}
+			gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+				RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
+					{Name: "gcs", Type: "gcs_uri_multipart"},
+					{Name: "media", Type: asyncTransformS3Multipart, Parameters: tt.params},
+				},
+			}
+			err := validateS3MultipartTransforms(gw)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), "requestTransforms[1] (media)") {
+				t.Errorf("error = %v, want it to name the transform", err)
+			}
+		})
+	}
+}
+
+// validateSpec surfaces the s3_multipart checks, so a bad transform becomes a
+// ValidationFailed condition instead of a crash-looping async processor.
+func TestValidateSpec_RejectsInvalidS3MultipartTransform(t *testing.T) {
+	gw := newTestGateway("test-s3-multipart")
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{
+			Name:       "media",
+			Type:       asyncTransformS3Multipart,
+			Parameters: map[string]string{"allowedBuckets": "not-a-list"},
+		}},
+	}
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "invalid parameters") {
+		t.Fatalf("validateSpec() error = %v, want invalid parameters", err)
+	}
+	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters = nil
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() with defaults error = %v, want nil", err)
+	}
+}
+
 func TestSpecToAsyncHelmValues_OtherTransformsGetNoS3Defaults(t *testing.T) {
 	gw := minimalAsyncGateway()
 	gw.Spec.FileStorage.S3.AccessKeyID = "s3admin"

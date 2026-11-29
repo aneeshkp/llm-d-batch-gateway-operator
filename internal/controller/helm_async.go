@@ -1,7 +1,12 @@
 package controller
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"maps"
+	"math"
+	"net/url"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -429,4 +434,68 @@ func s3MultipartEnv(s3Media bool, fs *batchv1alpha1.FileStorageSpec, secretName 
 			},
 		},
 	}
+}
+
+// s3MultipartParams mirrors the parameters of llm-d-async's s3_multipart
+// transform (pkg/asyncworker/transform/s3multipart, params). The transform
+// decodes them strictly when the async processor starts, and any error stops
+// the processor, taking all async dispatch down, not only media requests.
+type s3MultipartParams struct {
+	Endpoint       string   `json:"endpoint"`
+	Region         string   `json:"region"`
+	UsePathStyle   bool     `json:"usePathStyle"`
+	AllowedBuckets []string `json:"allowedBuckets"`
+	MaxFileBytes   int64    `json:"maxFileBytes"`
+}
+
+// validateS3MultipartTransforms rejects s3_multipart transforms the async
+// processor would fail to start with, checking the parameters as rendered
+// (user values plus the file store defaults) against the transform's own rules.
+// It also requires spec.fileStorage.s3: the batch-gateway processor confines
+// media references to the batch tenant's folder only in the S3 files bucket,
+// so with any other file store every tenant could read every allowed bucket.
+func validateS3MultipartTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
+	ac := gw.Spec.Processor.AsyncConfig
+	if ac == nil || ac.TransformConfig == nil {
+		return nil
+	}
+	for i, rt := range ac.TransformConfig.RequestTransforms {
+		if rt.Type != asyncTransformS3Multipart {
+			continue
+		}
+		field := fmt.Sprintf("processor.asyncConfig.transformConfig.requestTransforms[%d] (%s)", i, rt.Name)
+		if gw.Spec.FileStorage == nil || gw.Spec.FileStorage.S3 == nil {
+			return fmt.Errorf("%s: type %q requires spec.fileStorage.s3, the only file store where media references are confined to the batch tenant's folder", field, asyncTransformS3Multipart)
+		}
+		params := toJSONAwareMap(rt.Parameters)
+		defaultS3MultipartParams(params, gw.Spec.FileStorage)
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		var p s3MultipartParams
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&p); err != nil {
+			return fmt.Errorf("%s: invalid parameters (non-string values are JSON in a string, e.g. allowedBuckets: '[\"my-bucket\"]'): %w", field, err)
+		}
+		if len(p.AllowedBuckets) == 0 {
+			return fmt.Errorf("%s: at least one entry in allowedBuckets is required", field)
+		}
+		for _, b := range p.AllowedBuckets {
+			if b == "" {
+				return fmt.Errorf("%s: allowedBuckets entries must be non-empty", field)
+			}
+		}
+		if p.MaxFileBytes < 0 || p.MaxFileBytes > math.MaxInt64-2 {
+			return fmt.Errorf("%s: maxFileBytes must be between 0 and %d", field, int64(math.MaxInt64-2))
+		}
+		if p.Endpoint != "" {
+			u, err := url.Parse(p.Endpoint)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("%s: endpoint must be an http(s) URL, got %q", field, p.Endpoint)
+			}
+		}
+	}
+	return nil
 }
