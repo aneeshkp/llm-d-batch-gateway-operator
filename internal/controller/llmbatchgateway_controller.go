@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -826,6 +827,12 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 	}
 	if gw.Spec.Processor.AsyncConfig.Redis == nil && gw.Spec.Processor.AsyncConfig.SQL == nil {
 		return errors.New("processor.asyncConfig.redis or processor.asyncConfig.sql is required")
+	}
+	// Mirrors the CRD rule: the async processor sends the bearer token with
+	// every Prometheus query and would send it in cleartext over http://.
+	if auth := gw.Spec.Processor.AsyncConfig.PrometheusAuth; auth != nil && auth.BearerTokenFile != "" &&
+		!strings.HasPrefix(strings.ToLower(gw.Spec.Processor.AsyncConfig.PrometheusURL), "https://") {
+		return errors.New("processor.asyncConfig.prometheusURL must use https:// when prometheusAuth.bearerTokenFile is set")
 	}
 	if gw.Spec.Processor.AsyncConfig.ResultPollTimeout == "" {
 		return errors.New("processor.asyncConfig.resultPollTimeout is required")

@@ -250,6 +250,82 @@ func TestFileStorageBackendSelection(t *testing.T) {
 	}
 }
 
+// The async processor sends the bearer token with every Prometheus query, so
+// the API server must refuse a token with a non-https prometheusURL.
+func TestPrometheusBearerTokenRequiresHTTPS(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name        string
+		url         any // nil leaves prometheusURL unset
+		auth        map[string]any
+		wantInvalid bool
+	}{
+		{name: "token with https", url: "https://thanos-querier.openshift-monitoring.svc:9091", auth: map[string]any{"bearerTokenFile": "/var/run/secrets/kubernetes.io/serviceaccount/token"}},
+		{name: "token with uppercase HTTPS scheme", url: "HTTPS://thanos-querier:9091", auth: map[string]any{"bearerTokenFile": "/token"}},
+		{name: "token with http", url: "http://prometheus:9090", auth: map[string]any{"bearerTokenFile": "/token"}, wantInvalid: true},
+		{name: "token without prometheusURL", url: nil, auth: map[string]any{"bearerTokenFile": "/token"}, wantInvalid: true},
+		{name: "token with a URL that only contains https", url: "http://https-proxy:9090", auth: map[string]any{"bearerTokenFile": "/token"}, wantInvalid: true},
+		{name: "http without a token", url: "http://prometheus:9090"},
+		{name: "http with only a CA file", url: "http://prometheus:9090", auth: map[string]any{"caCertFile": "/ca.crt"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			asyncConfig := map[string]any{"redis": map[string]any{}}
+			if tt.url != nil {
+				asyncConfig["prometheusURL"] = tt.url
+			}
+			if tt.auth != nil {
+				asyncConfig["prometheusAuth"] = tt.auth
+			}
+			obj := &unstructured.Unstructured{}
+			obj.SetUnstructuredContent(map[string]any{
+				"apiVersion": batchv1alpha1.GroupVersion.String(),
+				"kind":       llmBatchGatewayKind,
+				"metadata": map[string]any{
+					"name":      "test-prom-auth-" + strings.ToLower(strings.ReplaceAll(tt.name, " ", "-")),
+					"namespace": "default",
+				},
+				"spec": map[string]any{
+					"secretRef":   map[string]any{"name": "test-secrets"},
+					"fileStorage": map[string]any{"fs": map[string]any{"claimName": "files"}},
+					"apiServer":   map[string]any{},
+					"gc":          map[string]any{},
+					"processor":   map[string]any{"asyncConfig": asyncConfig},
+				},
+			})
+
+			err := k8sClient.Create(ctx, obj)
+			if !tt.wantInvalid {
+				if err != nil {
+					t.Fatalf("Create() error = %v, want nil", err)
+				}
+				t.Cleanup(func() { _ = k8sClient.Delete(ctx, obj) })
+				return
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("Create() error = %v, want Invalid", err)
+			}
+			if !strings.Contains(err.Error(), "prometheusURL must use https:// when prometheusAuth.bearerTokenFile is set") {
+				t.Errorf("Create() error = %v, want the https message", err)
+			}
+		})
+	}
+}
+
+func TestValidateSpec_PrometheusBearerTokenRequiresHTTPS(t *testing.T) {
+	gw := newTestGateway("test-prom-https")
+	gw.Spec.Processor.AsyncConfig.PrometheusAuth = &batchv1alpha1.AsyncPrometheusAuthSpec{BearerTokenFile: "/token"}
+
+	gw.Spec.Processor.AsyncConfig.PrometheusURL = "http://prometheus:9090"
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "must use https://") {
+		t.Fatalf("validateSpec() error = %v, want the https error", err)
+	}
+	gw.Spec.Processor.AsyncConfig.PrometheusURL = "https://thanos-querier:9091"
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() error = %v, want nil", err)
+	}
+}
+
 func TestGCSAutoCreateBucketRequiresProjectID(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {

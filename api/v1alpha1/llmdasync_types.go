@@ -12,6 +12,7 @@ import (
 // controller always deploys the async-processor Deployment alongside the
 // core components.
 // +kubebuilder:validation:XValidation:rule="!(has(self.redis) && has(self.sql))",message="asyncConfig.redis and asyncConfig.sql are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.prometheusAuth) || !has(self.prometheusAuth.bearerTokenFile) || (has(self.prometheusURL) && self.prometheusURL.lowerAscii().startsWith('https://'))",message="prometheusURL must use https:// when prometheusAuth.bearerTokenFile is set"
 type AsyncProcessorSpec struct {
 	// Replicas is reserved for the future desired number of async-processor pods.
 	// It is currently ignored: the upstream llm-d-async chart hardcodes replicas to 1.
@@ -296,6 +297,7 @@ type AsyncWorkerPool struct {
 type AsyncPrometheusAuthSpec struct {
 	// BearerTokenFile is the path to a file holding the bearer token sent with
 	// every Prometheus query. It is re-read on each request, so rotated tokens apply.
+	// It requires an https:// prometheusURL, so the token is never sent in cleartext.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=4096
 	BearerTokenFile string `json:"bearerTokenFile,omitempty"`
