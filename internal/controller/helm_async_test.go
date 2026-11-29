@@ -604,3 +604,36 @@ func TestSpecToAsyncHelmValues_SQLDefaultQueuesDeduplicated(t *testing.T) {
 		t.Fatalf("len(queues) = %d, want 1 (deduplicated)", len(queues))
 	}
 }
+
+func TestRenderAsyncChart_PrometheusAuthFlags(t *testing.T) {
+	renderer, err := NewHelmRenderer("../../llm-d-async/charts/llm-d-async", testImages(), tlspkg.ProfileValues{})
+	if err != nil {
+		t.Fatalf("NewHelmRenderer() error: %v", err)
+	}
+	g := minimalAsyncGateway()
+	g.Spec.Processor.AsyncConfig.PrometheusAuth = &batchv1alpha1.AsyncPrometheusAuthSpec{
+		BearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		CACertFile:      "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	}
+	objects, err := renderer.RenderAsyncChart(g, testSecretName(g))
+	if err != nil {
+		t.Fatalf("RenderAsyncChart() error: %v", err)
+	}
+	for _, obj := range objects {
+		if obj.GetKind() != "Deployment" {
+			continue
+		}
+		containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+		args, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
+		for _, want := range []string{
+			"--prometheus-bearer-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+			"--prometheus-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+		} {
+			if !slices.Contains(args, want) {
+				t.Errorf("args = %v, want %s", args, want)
+			}
+		}
+		return
+	}
+	t.Fatal("async Deployment not found")
+}
