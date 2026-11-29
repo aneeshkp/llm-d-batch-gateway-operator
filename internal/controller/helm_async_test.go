@@ -658,3 +658,131 @@ func TestRenderAsyncChart_PrometheusAuthFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecToAsyncHelmValues_S3MultipartDefaultsFromFileStore(t *testing.T) {
+	gw := minimalAsyncGateway()
+	gw.Spec.FileStorage.S3.UsePathStyle = true
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
+			{Name: "media", Type: asyncTransformS3Multipart},
+		},
+	}
+	ap := specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)
+	tm := ap["transformConfig"].(map[string]any)["requestTransforms"].([]any)[0].(map[string]any)
+	params := tm["parameters"].(map[string]any)
+
+	if got := params["endpoint"]; got != "https://s3.example.com" {
+		t.Errorf("endpoint = %v, want the files store endpoint", got)
+	}
+	if got := params["region"]; got != "us-east-1" {
+		t.Errorf("region = %v, want us-east-1", got)
+	}
+	if got := params["usePathStyle"]; got != true {
+		t.Errorf("usePathStyle = %v, want true", got)
+	}
+	if got, ok := params["allowedBuckets"].([]any); !ok || !slices.Equal(got, []any{"llm-d-batch-gateway"}) {
+		t.Errorf("allowedBuckets = %v, want only the files bucket", params["allowedBuckets"])
+	}
+}
+
+func TestSpecToAsyncHelmValues_S3MultipartKeepsUserParams(t *testing.T) {
+	gw := minimalAsyncGateway()
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{
+			Name: "media",
+			Type: asyncTransformS3Multipart,
+			Parameters: map[string]string{
+				"endpoint":       "http://other:8333",
+				"allowedBuckets": `["shared-media"]`,
+				"maxFileBytes":   "1048576",
+			},
+		}},
+	}
+	ap := specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)
+	params := ap["transformConfig"].(map[string]any)["requestTransforms"].([]any)[0].(map[string]any)["parameters"].(map[string]any)
+
+	if got := params["endpoint"]; got != "http://other:8333" {
+		t.Errorf("endpoint = %v, want the user's value", got)
+	}
+	if got, ok := params["allowedBuckets"].([]any); !ok || !slices.Equal(got, []any{"shared-media"}) {
+		t.Errorf("allowedBuckets = %v, want the user's list", params["allowedBuckets"])
+	}
+	if got := params["maxFileBytes"]; got != float64(1048576) {
+		t.Errorf("maxFileBytes = %v (%T), want a number", got, got)
+	}
+}
+
+func TestSpecToAsyncHelmValues_OtherTransformsGetNoS3Defaults(t *testing.T) {
+	gw := minimalAsyncGateway()
+	gw.Spec.FileStorage.S3.AccessKeyID = "s3admin"
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{Name: "gcs", Type: "gcs_uri_multipart"}},
+	}
+	ap := specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)
+	tm := ap["transformConfig"].(map[string]any)["requestTransforms"].([]any)[0].(map[string]any)
+	if _, ok := tm["parameters"]; ok {
+		t.Errorf("parameters = %v, want none", tm["parameters"])
+	}
+	if _, ok := ap["env"]; ok {
+		t.Errorf("env = %v, want no S3 credentials", ap["env"])
+	}
+}
+
+func TestRenderAsyncChart_S3MultipartCredentials(t *testing.T) {
+	renderer, err := NewHelmRenderer("../../llm-d-async/charts/llm-d-async", testImages(), tlspkg.ProfileValues{})
+	if err != nil {
+		t.Fatalf("NewHelmRenderer() error: %v", err)
+	}
+	media := &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{Name: "media", Type: asyncTransformS3Multipart}},
+	}
+
+	containerEnv := func(t *testing.T, g *batchv1alpha1.LLMBatchGateway) []any {
+		t.Helper()
+		objects, err := renderer.RenderAsyncChart(g, testSecretName(g))
+		if err != nil {
+			t.Fatalf("RenderAsyncChart() error: %v", err)
+		}
+		for _, obj := range objects {
+			if obj.GetKind() != "Deployment" {
+				continue
+			}
+			containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+			env, _, _ := unstructured.NestedSlice(containers[0].(map[string]any), "env")
+			return env
+		}
+		t.Fatal("async Deployment not found")
+		return nil
+	}
+	hasEnv := func(env []any, name string) bool {
+		return slices.ContainsFunc(env, func(e any) bool { return e.(map[string]any)["name"] == name })
+	}
+
+	t.Run("static keys", func(t *testing.T) {
+		g := minimalAsyncGateway()
+		g.Spec.FileStorage.S3.AccessKeyID = "s3admin"
+		g.Spec.Processor.AsyncConfig.TransformConfig = media
+		env := containerEnv(t, g)
+		if !slices.ContainsFunc(env, func(e any) bool {
+			m := e.(map[string]any)
+			return m["name"] == "AWS_ACCESS_KEY_ID" && m["value"] == "s3admin"
+		}) {
+			t.Errorf("AWS_ACCESS_KEY_ID not set from fileStorage.s3.accessKeyId: %v", env)
+		}
+		if !hasEnvSecret(env, "AWS_SECRET_ACCESS_KEY", testSecretName(g), "s3-secret-access-key") {
+			t.Errorf("AWS_SECRET_ACCESS_KEY not wired to the gateway Secret: %v", env)
+		}
+		if !hasEnvSecret(env, "REDIS_URL", testSecretName(g), "redis-url") {
+			t.Errorf("REDIS_URL lost when adding S3 credentials: %v", env)
+		}
+	})
+
+	t.Run("default credential chain", func(t *testing.T) {
+		g := minimalAsyncGateway()
+		g.Spec.Processor.AsyncConfig.TransformConfig = media
+		env := containerEnv(t, g)
+		if hasEnv(env, "AWS_ACCESS_KEY_ID") || hasEnv(env, "AWS_SECRET_ACCESS_KEY") {
+			t.Errorf("static S3 keys injected without fileStorage.s3.accessKeyId: %v", env)
+		}
+	})
+}

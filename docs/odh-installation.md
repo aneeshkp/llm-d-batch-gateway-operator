@@ -318,6 +318,28 @@ spec:
 EOF
 ```
 
+#### Media endpoints (audio transcription/translation, image edits)
+
+`/v1/audio/transcriptions`, `/v1/audio/translations` (vLLM) and `/v1/images/edits` (vllm-omni) accept only `multipart/form-data`. To batch them, list them in `extraEndpoints` and add the llm-d-async `s3_multipart` request transform, which rewrites each JSON batch line into the multipart body. This needs an llm-d-async image that includes the transform (llm-d/llm-d-async#548) and a batch-gateway processor that validates media lines (llm-d/llm-d-batch-gateway#789).
+
+```yaml
+spec:
+  extraEndpoints:
+  - /v1/audio/transcriptions
+  - /v1/audio/translations
+  - /v1/images/edits
+  processor:
+    asyncConfig:
+      transformConfig:
+        requestTransforms:
+        - name: media
+          type: s3_multipart
+```
+
+With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). When `fileStorage.s3.accessKeyId` is set, it also gives the async processor `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `s3-secret-access-key` key of `secretRef`; otherwise the transform uses the AWS SDK default credential chain, as the gateway does.
+
+Batch lines reference media as `s3://bucket/key` or base64 `data:` URLs. The processor rejects, at ingestion, any `s3://` reference into the files bucket outside the batch tenant's folder. References to other buckets are checked only against `allowedBuckets`, and every tenant can read them: never add a bucket there that holds data a tenant must not see.
+
 ### Step 4: Check Batch Gateway status
 
 ```bash

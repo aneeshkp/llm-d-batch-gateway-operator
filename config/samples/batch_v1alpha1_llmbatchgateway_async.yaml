@@ -117,6 +117,11 @@ spec:
       #     type: gcs_uri_multipart
       #     parameters:
       #       providers: '["whisper","faster-whisper"]'
+      #   # Media endpoints (/v1/audio/*, /v1/images/edits; list them in
+      #   # extraEndpoints). endpoint, region, usePathStyle and allowedBuckets
+      #   # default to spec.fileStorage.s3; S3 keys come from secretRef.
+      #   - name: media
+      #     type: s3_multipart
       # modelServerMonitor:
       #   enabled: true
       #   selector:

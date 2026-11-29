@@ -18,6 +18,12 @@ const (
 	asyncQueuePrefix    = "llm-d-async:"
 	asyncTransportRedis = "redis-sortedset"
 	asyncTransportSQL   = "sql"
+
+	// asyncTransformS3Multipart is the llm-d-async request transform that
+	// turns JSON batch lines for the media endpoints into multipart bodies,
+	// reading s3:// references from object storage.
+	asyncTransformS3Multipart = "s3_multipart"
+	s3SecretAccessKeyKey      = "s3-secret-access-key"
 )
 
 func asyncRequestQueueName(pool string) string {
@@ -166,18 +172,27 @@ func specToAsyncHelmValues(gw *batchv1alpha1.LLMBatchGateway, secretName string,
 
 	if ac.TransformConfig != nil && len(ac.TransformConfig.RequestTransforms) > 0 {
 		var transforms []any
+		s3Media := false
 		for _, rt := range ac.TransformConfig.RequestTransforms {
 			tm := map[string]any{
 				"name": rt.Name,
 				"type": rt.Type,
 			}
-			if len(rt.Parameters) > 0 {
-				tm["parameters"] = toJSONAwareMap(rt.Parameters)
+			params := toJSONAwareMap(rt.Parameters)
+			if rt.Type == asyncTransformS3Multipart {
+				s3Media = true
+				defaultS3MultipartParams(params, gw.Spec.FileStorage)
+			}
+			if len(params) > 0 {
+				tm["parameters"] = params
 			}
 			transforms = append(transforms, tm)
 		}
 		ap["transformConfig"] = map[string]any{
 			"requestTransforms": transforms,
+		}
+		if env := s3MultipartEnv(s3Media, gw.Spec.FileStorage, secretName); len(env) > 0 {
+			ap["env"] = env
 		}
 	}
 
@@ -366,4 +381,52 @@ func prometheusAuthValues(auth *batchv1alpha1.AsyncPrometheusAuthSpec) map[strin
 	setIfNotEmpty(values, "bearerTokenFile", auth.BearerTokenFile)
 	setIfNotEmpty(values, "caCertFile", auth.CACertFile)
 	return values
+}
+
+// defaultS3MultipartParams fills the s3_multipart connection parameters the
+// user left unset from the gateway's S3 file store, so the transform reads the
+// same store the Files API writes to. allowedBuckets defaults to the files
+// bucket only: the processor confines references into that bucket to the batch
+// tenant's folder, while any other bucket listed there is readable by every
+// tenant.
+func defaultS3MultipartParams(params map[string]any, fs *batchv1alpha1.FileStorageSpec) {
+	if fs == nil || fs.S3 == nil {
+		return
+	}
+	s3 := fs.S3
+	if _, ok := params["endpoint"]; !ok && s3.Endpoint != "" {
+		params["endpoint"] = s3.Endpoint
+	}
+	if _, ok := params["region"]; !ok && s3.Region != "" {
+		params["region"] = s3.Region
+	}
+	if _, ok := params["usePathStyle"]; !ok && s3.UsePathStyle {
+		params["usePathStyle"] = true
+	}
+	if _, ok := params["allowedBuckets"]; !ok {
+		params["allowedBuckets"] = []any{s3.Bucket}
+	}
+}
+
+// s3MultipartEnv gives the async processor the files store's static S3
+// credentials when an s3_multipart transform is configured. The transform uses
+// the AWS SDK default chain; without spec.fileStorage.s3.accessKeyId the
+// gateway itself uses that chain too (e.g. workload identity), so nothing is
+// injected.
+func s3MultipartEnv(s3Media bool, fs *batchv1alpha1.FileStorageSpec, secretName string) []any {
+	if !s3Media || fs == nil || fs.S3 == nil || fs.S3.AccessKeyID == "" {
+		return nil
+	}
+	return []any{
+		map[string]any{"name": "AWS_ACCESS_KEY_ID", "value": fs.S3.AccessKeyID},
+		map[string]any{
+			"name": "AWS_SECRET_ACCESS_KEY",
+			"valueFrom": map[string]any{
+				"secretKeyRef": map[string]any{
+					"name": secretName,
+					"key":  s3SecretAccessKeyKey,
+				},
+			},
+		},
+	}
 }
