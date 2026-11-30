@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	batchv1alpha1 "github.com/opendatahub-io/llm-d-batch-gateway-operator/api/v1alpha1"
@@ -300,26 +301,37 @@ func TestSpecToAsyncHelmValues_TLS(t *testing.T) {
 }
 
 func TestSpecToAsyncHelmValues_PrometheusAuth(t *testing.T) {
-	gw := minimalAsyncGateway()
-	vals := specToAsyncHelmValues(gw, testSecretName(gw), testImages())
-	if _, ok := vals["ap"].(map[string]any)["prometheusAuth"]; ok {
-		t.Error("ap.prometheusAuth set without spec.processor.asyncConfig.prometheusAuth")
+	const token = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	const serviceCA = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
+	authOf := func(spec *batchv1alpha1.AsyncPrometheusAuthSpec) (map[string]any, bool) {
+		gw := minimalAsyncGateway()
+		gw.Spec.Processor.AsyncConfig.PrometheusAuth = spec
+		auth, ok := specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)["prometheusAuth"].(map[string]any)
+		return auth, ok
 	}
 
-	gw.Spec.Processor.AsyncConfig.PrometheusAuth = &batchv1alpha1.AsyncPrometheusAuthSpec{
-		BearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
-		CACertFile:      "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	// Off by default: no block, no token.
+	if auth, ok := authOf(nil); ok {
+		t.Errorf("ap.prometheusAuth = %v without spec.processor.asyncConfig.prometheusAuth, want unset", auth)
 	}
-	vals = specToAsyncHelmValues(gw, testSecretName(gw), testImages())
-	auth, ok := vals["ap"].(map[string]any)["prometheusAuth"].(map[string]any)
+
+	// An empty block turns authentication on with the service account mount.
+	auth, ok := authOf(&batchv1alpha1.AsyncPrometheusAuthSpec{})
 	if !ok {
-		t.Fatal("ap.prometheusAuth not set")
+		t.Fatal("ap.prometheusAuth not set for prometheusAuth: {}")
 	}
-	if got := auth["bearerTokenFile"]; got != "/var/run/secrets/kubernetes.io/serviceaccount/token" {
-		t.Errorf("prometheusAuth.bearerTokenFile = %v", got)
+	if auth["bearerTokenFile"] != token || auth["caCertFile"] != serviceCA {
+		t.Errorf("ap.prometheusAuth = %v, want the service account token and service CA", auth)
 	}
-	if got := auth["caCertFile"]; got != "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt" {
-		t.Errorf("prometheusAuth.caCertFile = %v", got)
+
+	// A set path overrides only its own default.
+	auth, _ = authOf(&batchv1alpha1.AsyncPrometheusAuthSpec{CACertFile: "/etc/tls/ca.crt"})
+	if auth["caCertFile"] != "/etc/tls/ca.crt" || auth["bearerTokenFile"] != token {
+		t.Errorf("ap.prometheusAuth = %v, want the custom CA and the default token", auth)
+	}
+	auth, _ = authOf(&batchv1alpha1.AsyncPrometheusAuthSpec{BearerTokenFile: "/custom/token"})
+	if auth["bearerTokenFile"] != "/custom/token" || auth["caCertFile"] != serviceCA {
+		t.Errorf("ap.prometheusAuth = %v, want the custom token and the default CA", auth)
 	}
 }
 
@@ -610,30 +622,39 @@ func TestRenderAsyncChart_PrometheusAuthFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHelmRenderer() error: %v", err)
 	}
-	g := minimalAsyncGateway()
-	g.Spec.Processor.AsyncConfig.PrometheusAuth = &batchv1alpha1.AsyncPrometheusAuthSpec{
-		BearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
-		CACertFile:      "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
-	}
-	objects, err := renderer.RenderAsyncChart(g, testSecretName(g))
-	if err != nil {
-		t.Fatalf("RenderAsyncChart() error: %v", err)
-	}
-	for _, obj := range objects {
-		if obj.GetKind() != "Deployment" {
-			continue
+	argsFor := func(auth *batchv1alpha1.AsyncPrometheusAuthSpec) []string {
+		t.Helper()
+		g := minimalAsyncGateway()
+		g.Spec.Processor.AsyncConfig.PrometheusAuth = auth
+		objects, err := renderer.RenderAsyncChart(g, testSecretName(g))
+		if err != nil {
+			t.Fatalf("RenderAsyncChart() error: %v", err)
 		}
-		containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
-		args, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
-		for _, want := range []string{
-			"--prometheus-bearer-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
-			"--prometheus-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
-		} {
-			if !slices.Contains(args, want) {
-				t.Errorf("args = %v, want %s", args, want)
+		for _, obj := range objects {
+			if obj.GetKind() != "Deployment" {
+				continue
 			}
+			containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+			args, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
+			return args
 		}
-		return
+		t.Fatal("async Deployment not found")
+		return nil
 	}
-	t.Fatal("async Deployment not found")
+
+	args := argsFor(&batchv1alpha1.AsyncPrometheusAuthSpec{})
+	for _, want := range []string{
+		"--prometheus-bearer-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token",
+		"--prometheus-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("args = %v, want %s", args, want)
+		}
+	}
+
+	for _, arg := range argsFor(nil) {
+		if strings.HasPrefix(arg, "--prometheus-bearer-token-file") || strings.HasPrefix(arg, "--prometheus-ca-cert") {
+			t.Errorf("args contain %s without prometheusAuth, want authentication off", arg)
+		}
+	}
 }
