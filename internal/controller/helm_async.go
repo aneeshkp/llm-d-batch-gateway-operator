@@ -29,6 +29,10 @@ const (
 	// reading s3:// references from object storage.
 	asyncTransformS3Multipart = "s3_multipart"
 	s3SecretAccessKeyKey      = "s3-secret-access-key"
+	// The AWS SDK default credential chain reads these, so the transform
+	// picks up the static keys without any configuration of its own.
+	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
+	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY"
 )
 
 func asyncRequestQueueName(pool string) string {
@@ -175,6 +179,18 @@ func specToAsyncHelmValues(gw *batchv1alpha1.LLMBatchGateway, secretName string,
 		ap["tls"] = tls
 	}
 
+	// Request transforms, for example:
+	//
+	//	transformConfig:
+	//	  requestTransforms:
+	//	  - name: media
+	//	    type: s3_multipart
+	//	    parameters:
+	//	      maxFileBytes: "26214400"
+	//
+	// s3_multipart parameters left unset are filled from spec.fileStorage.s3
+	// (defaultS3MultipartParams), and the transform gets the file store's
+	// static credentials (s3MultipartEnv).
 	if ac.TransformConfig != nil && len(ac.TransformConfig.RequestTransforms) > 0 {
 		var transforms []any
 		s3Media := false
@@ -394,6 +410,25 @@ func prometheusAuthValues(auth *batchv1alpha1.AsyncPrometheusAuthSpec) map[strin
 // bucket only: the processor confines references into that bucket to the batch
 // tenant's folder, while any other bucket listed there is readable by every
 // tenant.
+//
+// For example, with
+//
+//	fileStorage:
+//	  s3:
+//	    bucket: batch-files
+//	    endpoint: http://seaweedfs.batch.svc:8333
+//	    region: us-east-1
+//	    usePathStyle: true
+//
+// and no parameters on the transform, the rendered parameters are
+//
+//	endpoint: http://seaweedfs.batch.svc:8333
+//	region: us-east-1
+//	usePathStyle: true
+//	allowedBuckets: [batch-files]
+//
+// endpoint and region are added only when set on the file store, and
+// usePathStyle only when true. A parameter the user set is never changed.
 func defaultS3MultipartParams(params map[string]any, fs *batchv1alpha1.FileStorageSpec) {
 	if fs == nil || fs.S3 == nil {
 		return
@@ -423,9 +458,9 @@ func s3MultipartEnv(s3Media bool, fs *batchv1alpha1.FileStorageSpec, secretName 
 		return nil
 	}
 	return []any{
-		map[string]any{"name": "AWS_ACCESS_KEY_ID", "value": fs.S3.AccessKeyID},
+		map[string]any{"name": awsAccessKeyIDEnv, "value": fs.S3.AccessKeyID},
 		map[string]any{
-			"name": "AWS_SECRET_ACCESS_KEY",
+			"name": awsSecretAccessKeyEnv,
 			"valueFrom": map[string]any{
 				"secretKeyRef": map[string]any{
 					"name": secretName,
@@ -441,11 +476,21 @@ func s3MultipartEnv(s3Media bool, fs *batchv1alpha1.FileStorageSpec, secretName 
 // decodes them strictly when the async processor starts, and any error stops
 // the processor, taking all async dispatch down, not only media requests.
 type s3MultipartParams struct {
-	Endpoint       string   `json:"endpoint"`
-	Region         string   `json:"region"`
-	UsePathStyle   bool     `json:"usePathStyle"`
+	// Endpoint is the S3 API URL of a non-AWS store, such as SeaweedFS or
+	// MinIO. Empty means AWS S3.
+	Endpoint string `json:"endpoint"`
+	// Region is the signing region. Empty falls back to AWS_REGION or the
+	// shared AWS config.
+	Region string `json:"region"`
+	// UsePathStyle addresses objects as <endpoint>/<bucket>/<key> instead of
+	// <bucket>.<endpoint>/<key>. Most S3-compatible stores require it.
+	UsePathStyle bool `json:"usePathStyle"`
+	// AllowedBuckets lists the only buckets s3:// references may name. It
+	// must not be empty.
 	AllowedBuckets []string `json:"allowedBuckets"`
-	MaxFileBytes   int64    `json:"maxFileBytes"`
+	// MaxFileBytes caps the size of one media file read into a request body.
+	// Zero means the transform's default, 25 MiB (vLLM's upload limit).
+	MaxFileBytes int64 `json:"maxFileBytes"`
 }
 
 // validateS3MultipartTransforms rejects s3_multipart transforms the async
@@ -454,6 +499,14 @@ type s3MultipartParams struct {
 // It also requires spec.fileStorage.s3: the batch-gateway processor confines
 // media references to the batch tenant's folder only in the S3 files bucket,
 // so with any other file store every tenant could read every allowed bucket.
+//
+// For each s3_multipart transform it rejects:
+//   - a gateway without spec.fileStorage.s3;
+//   - a parameter the transform does not know, or a value of the wrong type
+//     (non-string values are written as JSON in a string);
+//   - an empty allowedBuckets, or an empty bucket name in it;
+//   - a maxFileBytes below 0 or above math.MaxInt64-2;
+//   - an endpoint that is not an http:// or https:// URL with a host.
 func validateS3MultipartTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
 	ac := gw.Spec.Processor.AsyncConfig
 	if ac == nil || ac.TransformConfig == nil {
