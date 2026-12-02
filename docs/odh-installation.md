@@ -346,7 +346,7 @@ With `fileStorage.s3`, the operator fills the transform parameters you leave uns
             maxFileBytes: "26214400"
 ```
 
-The effective `region` must be non-empty. A non-empty transform region takes precedence; a missing or explicitly empty region uses `fileStorage.s3.region`. If neither provides a non-empty region, the operator rejects the resource instead of relying on the async pod's AWS environment or shared AWS configuration.
+The effective `region` must be non-empty. A non-empty transform region takes precedence; a missing or explicitly empty region uses `fileStorage.s3.region`. If neither provides a non-empty region, the operator rejects the resource instead of relying on the async pod's AWS environment or shared AWS configuration. Other explicit overrides are kept as written and pass validation: an empty `endpoint` makes the transform use AWS S3 instead of the file-store endpoint, and `usePathStyle: false` disables path-style addressing even when the file store uses it.
 
 The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has invalid parameters (an unknown name, a value of the wrong type, an empty effective `region`, an empty `allowedBuckets`, or a non-http(s) `endpoint`). This catches configuration errors before deployment instead of leaving the async processor unable to serve requests.
 
