@@ -311,6 +311,14 @@ type statusFailure struct {
 // message, emits a warning event and patches the status subresource. A non-nil
 // return means the status itself could not be patched.
 func (r *LLMBatchGatewayReconciler) recordFailure(ctx context.Context, gw *batchv1alpha1.LLMBatchGateway, failure statusFailure) error {
+	// Decoder errors can echo input. Keep the condition and warning event
+	// writable even when the original diagnostic exceeds their size limits.
+	const maxFailureMessageBytes = 1024
+	if len(failure.message) > maxFailureMessageBytes {
+		const suffix = "..."
+		prefix := failure.message[:maxFailureMessageBytes-len(suffix)]
+		failure.message = strings.ToValidUTF8(prefix, "") + suffix
+	}
 	gw.Status.ObservedGeneration = gw.Generation
 	for _, condType := range failure.conditions {
 		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
@@ -994,7 +1002,7 @@ func validateAsyncPrometheusGates(transport string, queues []batchv1alpha1.Async
 }
 
 func validateGatePrometheusURL(owner, gateType string, params map[string]string, prometheusURL string) error {
-	path, err := prometheusGatePath("gate", gateType, toStringInterfaceMap(params))
+	path, err := prometheusGatePath("gate", gateType, toStringInterfaceMap(params), 1)
 	if err != nil {
 		return fmt.Errorf("processor.asyncConfig gateParams for %s are invalid: %w", owner, err)
 	}
@@ -1016,7 +1024,13 @@ type nestedGateConfig struct {
 // `gate "wait-on-refuse" > gate "composite" > gates[1] "inference-pool-ready"`,
 // or "" when no gate in the tree does. Nested gates are decoded the way the
 // llm-d-async gate factory decodes them.
-func prometheusGatePath(label, gateType string, params map[string]any) (string, error) {
+func prometheusGatePath(label, gateType string, params map[string]any, depth int) (string, error) {
+	// A structured child is re-encoded to match the dispatcher's JSON
+	// decoding. Cap the number of times any subtree can be decoded.
+	const maxGateDepth = 32
+	if depth > maxGateDepth {
+		return "", fmt.Errorf("%s: gate nesting exceeds %d levels", label, maxGateDepth)
+	}
 	path := fmt.Sprintf("%s %q", label, gateType)
 	if isPrometheusGate(gateType) {
 		return path, nil
@@ -1026,13 +1040,13 @@ func prometheusGatePath(label, gateType string, params map[string]any) (string, 
 	var childLabel func(i int) string
 	switch gateType {
 	case gateComposite:
-		if err := decodeGateParam(params, "gates", &children); err != nil {
+		if err := decodeGateParam(params, "gates", true, &children); err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
 		}
 		childLabel = func(i int) string { return fmt.Sprintf("gates[%d]", i) }
 	case gateWaitOnRefuse:
 		var child *nestedGateConfig
-		if err := decodeGateParam(params, "gate", &child); err != nil {
+		if err := decodeGateParam(params, "gate", true, &child); err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
 		}
 		if child != nil {
@@ -1041,8 +1055,18 @@ func prometheusGatePath(label, gateType string, params map[string]any) (string, 
 		childLabel = func(int) string { return "gate" }
 	case gateTierPriorityAdmission:
 		child := nestedGateConfig{}
-		child.GateType, _ = params["saturation_gate"].(string)
-		if err := decodeGateParam(params, "saturation_gate_params", &child.GateParams); err != nil {
+		switch gate := params["saturation_gate"].(type) {
+		case string:
+			child.GateType = gate
+			if gate == "" {
+				return "", fmt.Errorf("%s: saturation_gate is required", path)
+			}
+		case bool, float64:
+			// The dispatcher stringifies these, but neither can name a Prometheus gate.
+		default:
+			return "", fmt.Errorf("%s: saturation_gate is required", path)
+		}
+		if err := decodeGateParam(params, "saturation_gate_params", false, &child.GateParams); err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
 		}
 		children = []nestedGateConfig{child}
@@ -1053,7 +1077,7 @@ func prometheusGatePath(label, gateType string, params map[string]any) (string, 
 	// dispatcher builds all of them, so a malformed later one fails it too.
 	var found string
 	for i, child := range children {
-		childPath, err := prometheusGatePath(childLabel(i), child.GateType, child.GateParams)
+		childPath, err := prometheusGatePath(childLabel(i), child.GateType, child.GateParams, depth+1)
 		if err != nil {
 			return "", fmt.Errorf("%s > %w", path, err)
 		}
@@ -1067,10 +1091,13 @@ func prometheusGatePath(label, gateType string, params map[string]any) (string, 
 // decodeGateParam decodes params[key] into out. Like the llm-d-async gate
 // factory, it accepts the value as a JSON string (the only form a CRD
 // gateParams value can take) or as already-decoded JSON (inside a nested gate's
-// gate_params), and treats a missing or empty value as absent.
-func decodeGateParam(params map[string]any, key string, out any) error {
+// gate_params). Missing and empty values are errors for required params only.
+func decodeGateParam(params map[string]any, key string, required bool, out any) error {
 	v, ok := params[key]
 	if !ok || v == nil || v == "" {
+		if required {
+			return fmt.Errorf("%s is required", key)
+		}
 		return nil
 	}
 	data, isString := v.(string)

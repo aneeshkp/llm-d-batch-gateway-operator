@@ -1069,6 +1069,12 @@ func TestValidateSpecPrometheusGatesNested(t *testing.T) {
 		invalidJSON = "gateParams for "
 	)
 	queue := fmt.Sprintf("%q", asyncRequestQueueName("pool-a"))
+	nestedWaitGate := func(levels int) map[string]string {
+		const prefix = `{"gate_type":"wait-on-refuse","gate_params":{"gate":`
+		return map[string]string{
+			"gate": strings.Repeat(prefix, levels-2) + poolReady + strings.Repeat("}}", levels-2),
+		}
+	}
 	tests := []struct {
 		name          string
 		sql           bool
@@ -1078,6 +1084,24 @@ func TestValidateSpecPrometheusGatesNested(t *testing.T) {
 		prometheusURL string
 		wantMessage   string
 	}{
+		{
+			name:          "32 gate levels are allowed",
+			queueGate:     "wait-on-refuse",
+			queueParams:   nestedWaitGate(32),
+			prometheusURL: promURL,
+		},
+		{
+			name:          "33 gate levels are rejected",
+			queueGate:     "wait-on-refuse",
+			queueParams:   nestedWaitGate(33),
+			prometheusURL: promURL,
+			wantMessage:   "gate nesting exceeds 32 levels",
+		},
+		{
+			name:        "quoted queue environment value is accepted",
+			queueGate:   "composite",
+			queueParams: map[string]string{"gates": `[{"gate_type":"local-max-concurrency","gate_params":{"limit":"$(LIMIT)"}}]`},
+		},
 		{
 			name:        "redis queue inference-pool-ready",
 			queueGate:   "inference-pool-ready",
@@ -1128,6 +1152,38 @@ func TestValidateSpecPrometheusGatesNested(t *testing.T) {
 			name:        "nested gates without prometheus",
 			queueGate:   "wait-on-refuse",
 			queueParams: map[string]string{"gate": `{"gate_type":"composite","gate_params":{"gates":[` + redisQuota + `]}}`},
+		},
+		{
+			name:          "composite without gates",
+			queueGate:     "composite",
+			prometheusURL: promURL,
+			wantMessage:   `gate "composite": gates is required`,
+		},
+		{
+			name:          "wait-on-refuse with empty gate",
+			queueGate:     "wait-on-refuse",
+			queueParams:   map[string]string{"gate": ""},
+			prometheusURL: promURL,
+			wantMessage:   `gate "wait-on-refuse": gate is required`,
+		},
+		{
+			name:      "nested composite with null gates",
+			queueGate: "wait-on-refuse",
+			queueParams: map[string]string{
+				"gate": `{"gate_type":"composite","gate_params":{"gates":null}}`,
+			},
+			wantMessage: `gate "wait-on-refuse" > gate "composite": gates is required`,
+		},
+		{
+			name:          "tier-priority-admission without saturation gate",
+			queueGate:     "tier-priority-admission",
+			prometheusURL: promURL,
+			wantMessage:   `gate "tier-priority-admission": saturation_gate is required`,
+		},
+		{
+			name:        "tier-priority-admission with optional params omitted",
+			queueGate:   "tier-priority-admission",
+			queueParams: map[string]string{"saturation_gate": "constant"},
 		},
 		{
 			name:          "malformed composite gates with prometheusURL",
@@ -2910,6 +2966,16 @@ func TestReconcileRedisValidationFailure(t *testing.T) {
 			},
 			wantMessage: `gate "composite": parsing gates`,
 		},
+		{
+			name: "oversized gate diagnostic",
+			mutate: func(g *batchv1alpha1.LLMBatchGateway) {
+				g.Spec.Processor.AsyncConfig.Redis.GateType = "wait-on-refuse"
+				g.Spec.Processor.AsyncConfig.Redis.GateParams = map[string]string{
+					"gate": `{"gate_type":"constant","gate_params":{"number":` + strings.Repeat("9", 33000) + `}}`,
+				}
+			},
+			wantMessage: `gate "wait-on-refuse": parsing gate`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2939,8 +3005,8 @@ func TestReconcileRedisValidationFailure(t *testing.T) {
 			if readyCond == nil {
 				t.Fatal("Ready condition missing")
 			}
-			if readyCond.Reason != reasonValidationFailed {
-				t.Errorf("Ready reason = %q, want %q (message: %s)", readyCond.Reason, reasonValidationFailed, readyCond.Message)
+			if readyCond.Status != metav1.ConditionFalse || readyCond.Reason != reasonValidationFailed {
+				t.Errorf("Ready = %s/%q, want False/%q", readyCond.Status, readyCond.Reason, reasonValidationFailed)
 			}
 			if !strings.Contains(readyCond.Message, tt.wantMessage) {
 				t.Errorf("Ready message = %q, want it to contain %q", readyCond.Message, tt.wantMessage)
