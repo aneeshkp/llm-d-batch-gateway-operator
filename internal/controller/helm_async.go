@@ -428,7 +428,8 @@ func prometheusAuthValues(auth *batchv1alpha1.AsyncPrometheusAuthSpec) map[strin
 //	allowedBuckets: [batch-files]
 //
 // endpoint and region are added only when set on the file store, and
-// usePathStyle only when true. A parameter the user set is never changed.
+// usePathStyle only when true. Region also defaults when explicitly empty;
+// other parameters the user set are never changed.
 func defaultS3MultipartParams(params map[string]any, fs *batchv1alpha1.FileStorageSpec) {
 	if fs == nil || fs.S3 == nil {
 		return
@@ -437,7 +438,7 @@ func defaultS3MultipartParams(params map[string]any, fs *batchv1alpha1.FileStora
 	if _, ok := params["endpoint"]; !ok && s3.Endpoint != "" {
 		params["endpoint"] = s3.Endpoint
 	}
-	if _, ok := params["region"]; !ok && s3.Region != "" {
+	if region, ok := params["region"]; (!ok || region == "") && s3.Region != "" {
 		params["region"] = s3.Region
 	}
 	if _, ok := params["usePathStyle"]; !ok && s3.UsePathStyle {

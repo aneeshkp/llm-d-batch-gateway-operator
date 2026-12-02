@@ -336,7 +336,7 @@ spec:
           type: s3_multipart
 ```
 
-With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). Parameters you set win. Values other than strings are written as JSON in a string, for example:
+With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). Explicit parameters take precedence, except that an empty region also uses the file-store default. Values other than strings are written as JSON in a string, for example:
 
 ```yaml
         - name: media
@@ -346,7 +346,7 @@ With `fileStorage.s3`, the operator fills the transform parameters you leave uns
             maxFileBytes: "26214400"
 ```
 
-The effective `region` must be non-empty: set it on `fileStorage.s3` or in the transform's parameters. An explicit empty parameter overrides the file-store default and is rejected; the operator does not rely on the async pod's AWS environment or shared AWS configuration for validation.
+The effective `region` must be non-empty. A non-empty transform region takes precedence; a missing or explicitly empty region uses `fileStorage.s3.region`. If neither provides a non-empty region, the operator rejects the resource instead of relying on the async pod's AWS environment or shared AWS configuration.
 
 The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has invalid parameters (an unknown name, a value of the wrong type, an empty effective `region`, an empty `allowedBuckets`, or a non-http(s) `endpoint`). This catches configuration errors before deployment instead of leaving the async processor unable to serve requests.
 

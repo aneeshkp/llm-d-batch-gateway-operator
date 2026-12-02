@@ -712,8 +712,8 @@ func TestSpecToAsyncHelmValues_S3MultipartKeepsUserParams(t *testing.T) {
 	}
 }
 
-// The file store's region and path style are only defaults: a user's own
-// values, including an explicit false, are kept.
+// A non-empty user region and an explicit false path style override the file
+// store defaults; an empty region inherits the file store region.
 func TestSpecToAsyncHelmValues_S3MultipartKeepsUserRegionAndPathStyle(t *testing.T) {
 	gw := minimalAsyncGateway()
 	gw.Spec.FileStorage.S3.UsePathStyle = true
@@ -733,6 +733,13 @@ func TestSpecToAsyncHelmValues_S3MultipartKeepsUserRegionAndPathStyle(t *testing
 	if got := params["usePathStyle"]; got != false {
 		t.Errorf("usePathStyle = %v (%T), want the user's false", got, got)
 	}
+
+	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters["region"] = ""
+	ap = specToAsyncHelmValues(gw, testSecretName(gw), testImages())["ap"].(map[string]any)
+	params = ap["transformConfig"].(map[string]any)["requestTransforms"].([]any)[0].(map[string]any)["parameters"].(map[string]any)
+	if got := params["region"]; got != "us-east-1" {
+		t.Errorf("region after empty override = %v, want the file store region us-east-1", got)
+	}
 }
 
 // Validate the effective parameters before deployment, including the signing
@@ -748,7 +755,8 @@ func TestValidateS3MultipartTransforms(t *testing.T) {
 	}{
 		{name: "defaults from the file store"},
 		{name: "missing effective region", noRegion: true, wantErr: "region must be non-empty"},
-		{name: "empty region overrides file store default", params: map[string]string{"region": ""}, wantErr: "region must be non-empty"},
+		{name: "empty region inherits file store default", params: map[string]string{"region": ""}},
+		{name: "both regions empty", noRegion: true, params: map[string]string{"region": ""}, wantErr: "region must be non-empty"},
 		{name: "null region overrides file store default", params: map[string]string{"region": "null"}, wantErr: "region must be non-empty"},
 		{name: "explicit region without file store region", noRegion: true, params: map[string]string{"region": "eu-west-1"}},
 		{name: "explicit region overrides file store default", params: map[string]string{"region": "eu-west-1"}},
@@ -831,9 +839,15 @@ func TestValidateSpec_RejectsInvalidS3MultipartTransform(t *testing.T) {
 		t.Fatalf("validateSpec() error = %v, want invalid parameters", err)
 	}
 	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters = map[string]string{"region": ""}
-	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "region must be non-empty") {
-		t.Fatalf("validateSpec() with empty region error = %v, want non-empty region required", err)
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() with empty region and file store default error = %v, want nil", err)
 	}
+	fileRegion := gw.Spec.FileStorage.S3.Region
+	gw.Spec.FileStorage.S3.Region = ""
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "region must be non-empty") {
+		t.Fatalf("validateSpec() with both regions empty error = %v, want non-empty region required", err)
+	}
+	gw.Spec.FileStorage.S3.Region = fileRegion
 	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters = nil
 	if err := validateSpec(gw); err != nil {
 		t.Fatalf("validateSpec() with defaults error = %v, want nil", err)
