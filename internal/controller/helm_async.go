@@ -479,8 +479,8 @@ type s3MultipartParams struct {
 	// Endpoint is the S3 API URL of a non-AWS store, such as SeaweedFS or
 	// MinIO. Empty means AWS S3.
 	Endpoint string `json:"endpoint"`
-	// Region is the signing region. Empty falls back to AWS_REGION or the
-	// shared AWS config.
+	// Region is the signing region. It must be non-empty after applying the
+	// file store defaults; pod-local AWS configuration is not validated here.
 	Region string `json:"region"`
 	// UsePathStyle addresses objects as <endpoint>/<bucket>/<key> instead of
 	// <bucket>.<endpoint>/<key>. Most S3-compatible stores require it.
@@ -504,6 +504,7 @@ type s3MultipartParams struct {
 //   - a gateway without spec.fileStorage.s3;
 //   - a parameter the transform does not know, or a value of the wrong type
 //     (non-string values are written as JSON in a string);
+//   - an empty region after applying the file store defaults;
 //   - an empty allowedBuckets, or an empty bucket name in it;
 //   - a maxFileBytes below 0 or above math.MaxInt64-2;
 //   - an endpoint that is not an http:// or https:// URL with a host.
@@ -531,6 +532,9 @@ func validateS3MultipartTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&p); err != nil {
 			return fmt.Errorf("%s: invalid parameters (non-string values are JSON in a string, e.g. allowedBuckets: '[\"my-bucket\"]'): %w", field, err)
+		}
+		if p.Region == "" {
+			return fmt.Errorf("%s: region must be non-empty; set it in the transform parameters or spec.fileStorage.s3.region", field)
 		}
 		if len(p.AllowedBuckets) == 0 {
 			return fmt.Errorf("%s: at least one entry in allowedBuckets is required", field)

@@ -320,7 +320,7 @@ EOF
 
 #### Media endpoints (audio transcription/translation, image edits)
 
-`/v1/audio/transcriptions`, `/v1/audio/translations` (vLLM) and `/v1/images/edits` (vllm-omni) accept only `multipart/form-data`. To batch them, list them in `extraEndpoints` and add the llm-d-async `s3_multipart` request transform, which rewrites each JSON batch line into the multipart body. This needs an llm-d-async image that includes the transform (llm-d/llm-d-async#548) and a batch-gateway processor that validates media lines (llm-d/llm-d-batch-gateway#789).
+`/v1/audio/transcriptions`, `/v1/audio/translations` (vLLM) and `/v1/images/edits` (vllm-omni) accept only `multipart/form-data`. To batch them, list them in `extraEndpoints` and add the llm-d-async `s3_multipart` request transform, which rewrites each JSON batch line into the multipart body. This requires upstream llm-d-async v1.1 or later.
 
 ```yaml
 spec:
@@ -346,7 +346,9 @@ With `fileStorage.s3`, the operator fills the transform parameters you leave uns
             maxFileBytes: "26214400"
 ```
 
-The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has parameters the transform cannot start with (an unknown name, a value of the wrong type, an empty `allowedBuckets`, a non-http(s) `endpoint`). Without that check the async processor would fail to start, stopping all async dispatch.
+The effective `region` must be non-empty: set it on `fileStorage.s3` or in the transform's parameters. An explicit empty parameter overrides the file-store default and is rejected; the operator does not rely on the async pod's AWS environment or shared AWS configuration for validation.
+
+The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has invalid parameters (an unknown name, a value of the wrong type, an empty effective `region`, an empty `allowedBuckets`, or a non-http(s) `endpoint`). This catches configuration errors before deployment instead of leaving the async processor unable to serve requests.
 
 When `fileStorage.s3.accessKeyId` is set, the operator also gives the async processor `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `s3-secret-access-key` key of `secretRef`. That is the gateway's own key, with read and write access to the whole files bucket, although the transform only reads objects. Without `accessKeyId`, the transform uses the AWS SDK default credential chain. With workload identity (IRSA, GKE Workload Identity), give the async processor's ServiceAccount the same binding as the gateway's: it is a separate ServiceAccount and does not inherit the gateway's annotations.
 

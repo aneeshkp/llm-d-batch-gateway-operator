@@ -735,17 +735,23 @@ func TestSpecToAsyncHelmValues_S3MultipartKeepsUserRegionAndPathStyle(t *testing
 	}
 }
 
-// Each rejected case would stop the async processor at startup: the
-// s3_multipart transform decodes its parameters strictly.
+// Validate the effective parameters before deployment, including the signing
+// region that would otherwise depend on the async pod's AWS configuration.
 func TestValidateS3MultipartTransforms(t *testing.T) {
 	tests := []struct {
-		name    string
-		params  map[string]string
-		gcs     bool   // use a GCS file store instead of S3
-		noFiles bool   // no file store at all
-		wantErr string // substring; empty means accepted
+		name     string
+		params   map[string]string
+		gcs      bool   // use a GCS file store instead of S3
+		noFiles  bool   // no file store at all
+		noRegion bool   // no region configured on the S3 file store
+		wantErr  string // substring; empty means accepted
 	}{
 		{name: "defaults from the file store"},
+		{name: "missing effective region", noRegion: true, wantErr: "region must be non-empty"},
+		{name: "empty region overrides file store default", params: map[string]string{"region": ""}, wantErr: "region must be non-empty"},
+		{name: "null region overrides file store default", params: map[string]string{"region": "null"}, wantErr: "region must be non-empty"},
+		{name: "explicit region without file store region", noRegion: true, params: map[string]string{"region": "eu-west-1"}},
+		{name: "explicit region overrides file store default", params: map[string]string{"region": "eu-west-1"}},
 		{name: "extra buckets as a JSON list", params: map[string]string{"allowedBuckets": `["llm-d-batch-gateway","media"]`}},
 		{name: "maxFileBytes as a number", params: map[string]string{"maxFileBytes": "1048576"}},
 		{name: "explicit usePathStyle false", params: map[string]string{"usePathStyle": "false"}},
@@ -765,6 +771,9 @@ func TestValidateS3MultipartTransforms(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			gw := minimalAsyncGateway()
+			if tt.noRegion {
+				gw.Spec.FileStorage.S3.Region = ""
+			}
 			switch {
 			case tt.gcs:
 				gw.Spec.FileStorage = &batchv1alpha1.FileStorageSpec{GCS: &batchv1alpha1.GCSStorageSpec{Bucket: "files"}}
@@ -794,6 +803,19 @@ func TestValidateS3MultipartTransforms(t *testing.T) {
 	}
 }
 
+func TestValidateS3MultipartTransforms_OtherTypesIgnoreRegion(t *testing.T) {
+	gw := minimalAsyncGateway()
+	gw.Spec.FileStorage.S3.Region = ""
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
+			{Name: "gcs", Type: "gcs_uri_multipart"},
+		},
+	}
+	if err := validateS3MultipartTransforms(gw); err != nil {
+		t.Fatalf("non-S3 transform with empty region error = %v, want nil", err)
+	}
+}
+
 // validateSpec surfaces the s3_multipart checks, so a bad transform becomes a
 // ValidationFailed condition instead of a crash-looping async processor.
 func TestValidateSpec_RejectsInvalidS3MultipartTransform(t *testing.T) {
@@ -807,6 +829,10 @@ func TestValidateSpec_RejectsInvalidS3MultipartTransform(t *testing.T) {
 	}
 	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "invalid parameters") {
 		t.Fatalf("validateSpec() error = %v, want invalid parameters", err)
+	}
+	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters = map[string]string{"region": ""}
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "region must be non-empty") {
+		t.Fatalf("validateSpec() with empty region error = %v, want non-empty region required", err)
 	}
 	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters = nil
 	if err := validateSpec(gw); err != nil {

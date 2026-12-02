@@ -117,13 +117,11 @@ spec:
       #     type: gcs_uri_multipart
       #     parameters:
       #       providers: '["whisper","faster-whisper"]'
-      #   # Media endpoints (/v1/audio/*, /v1/images/edits; list them in
-      #   # extraEndpoints). It can sit alongside the gcs_uri_multipart
-      #   # transform above: each claims only requests carrying its own field
-      #   # (gcs_uri, or file/images). Requires
-      #   # spec.fileStorage.s3; endpoint, region, usePathStyle and
-      #   # allowedBuckets default to it, and with fileStorage.s3.accessKeyId the
-      #   # S3 secret key comes from secretRef.
+      #   # Set type: s3_multipart to batch audio and image-edit requests;
+      #   # name is a label you choose. Add the endpoints to extraEndpoints.
+      #   # Requires spec.fileStorage.s3; unset connection parameters default
+      #   # to that file store. Static credentials come from secretRef when
+      #   # fileStorage.s3.accessKeyId is set.
       #   - name: media
       #     type: s3_multipart
       # modelServerMonitor:
