@@ -1048,13 +1048,11 @@ func prometheusGatePath(label, gateType string, params map[string]any, depth int
 		}
 		childLabel = func(i int) string { return fmt.Sprintf("gates[%d]", i) }
 	case gateWaitOnRefuse:
-		var child *nestedGateConfig
+		var child nestedGateConfig
 		if err := decodeGateParam(params, "gate", true, &child); err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
 		}
-		if child != nil {
-			children = []nestedGateConfig{*child}
-		}
+		children = []nestedGateConfig{child}
 		childLabel = func(int) string { return "gate" }
 	case gateTierPriorityAdmission:
 		child := nestedGateConfig{}
@@ -1094,7 +1092,7 @@ func prometheusGatePath(label, gateType string, params map[string]any, depth int
 // decodeGateParam decodes params[key] into out. Like the llm-d-async gate
 // factory, it accepts the value as a JSON string (the only form a CRD
 // gateParams value can take) or as already-decoded JSON (inside a nested gate's
-// gate_params). Missing and empty values are errors for required params only.
+// gate_params). Required params cannot be missing, empty, or JSON null.
 func decodeGateParam(params map[string]any, key string, required bool, out any) error {
 	v, ok := params[key]
 	if !ok || v == nil || v == "" {
@@ -1104,6 +1102,9 @@ func decodeGateParam(params map[string]any, key string, required bool, out any) 
 		return nil
 	}
 	data, isString := v.(string)
+	if required && isString && strings.Trim(data, " \t\r\n") == "null" {
+		return fmt.Errorf("%s is required", key)
+	}
 	raw := []byte(data)
 	if !isString {
 		var err error

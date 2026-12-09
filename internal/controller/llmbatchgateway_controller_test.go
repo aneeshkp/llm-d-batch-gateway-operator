@@ -1160,11 +1160,28 @@ func TestValidateSpecPrometheusGatesNested(t *testing.T) {
 			wantMessage:   `gate "composite": gates is required`,
 		},
 		{
+			name:        "composite with empty gates needs no prometheus URL",
+			queueGate:   "composite",
+			queueParams: map[string]string{"gates": "[]"},
+		},
+		{
+			name:        "composite with JSON null gates",
+			queueGate:   "composite",
+			queueParams: map[string]string{"gates": "null"},
+			wantMessage: `gate "composite": gates is required`,
+		},
+		{
 			name:          "wait-on-refuse with empty gate",
 			queueGate:     "wait-on-refuse",
 			queueParams:   map[string]string{"gate": ""},
 			prometheusURL: promURL,
 			wantMessage:   `gate "wait-on-refuse": gate is required`,
+		},
+		{
+			name:        "wait-on-refuse with JSON null gate surrounded by whitespace",
+			queueGate:   "wait-on-refuse",
+			queueParams: map[string]string{"gate": " \tnull\n"},
+			wantMessage: `gate "wait-on-refuse": gate is required`,
 		},
 		{
 			name:      "nested composite with null gates",
@@ -1184,6 +1201,14 @@ func TestValidateSpecPrometheusGatesNested(t *testing.T) {
 			name:        "tier-priority-admission with optional params omitted",
 			queueGate:   "tier-priority-admission",
 			queueParams: map[string]string{"saturation_gate": "constant"},
+		},
+		{
+			name:      "nested saturation gate scalars need no prometheus URL",
+			queueGate: "composite",
+			queueParams: map[string]string{
+				"gates": `[{"gate_type":"tier-priority-admission","gate_params":{"saturation_gate":false}},` +
+					`{"gate_type":"tier-priority-admission","gate_params":{"saturation_gate":0}}]`,
+			},
 		},
 		{
 			name:          "malformed composite gates with prometheusURL",
@@ -2920,9 +2945,10 @@ func TestReconcileRedisValidationFailure(t *testing.T) {
 		batchGWHelmRenderer, asyncHelmRenderer, fakeRecorder, 5*time.Minute, 30*time.Second)
 
 	tests := []struct {
-		name        string
-		mutate      func(*batchv1alpha1.LLMBatchGateway)
-		wantMessage string
+		name           string
+		mutate         func(*batchv1alpha1.LLMBatchGateway)
+		wantMessage    string
+		wantTruncation bool
 	}{
 		{
 			name: "derived queues without a gateway URL",
@@ -2974,7 +3000,8 @@ func TestReconcileRedisValidationFailure(t *testing.T) {
 					"gate": `{"gate_type":"constant","gate_params":{"number":` + strings.Repeat("9", 33000) + `}}`,
 				}
 			},
-			wantMessage: `gate "wait-on-refuse": parsing gate`,
+			wantMessage:    `gate "wait-on-refuse": parsing gate`,
+			wantTruncation: true,
 		},
 	}
 
@@ -3010,6 +3037,9 @@ func TestReconcileRedisValidationFailure(t *testing.T) {
 			}
 			if !strings.Contains(readyCond.Message, tt.wantMessage) {
 				t.Errorf("Ready message = %q, want it to contain %q", readyCond.Message, tt.wantMessage)
+			}
+			if tt.wantTruncation && (len(readyCond.Message) > 1024 || !strings.HasSuffix(readyCond.Message, "...")) {
+				t.Errorf("Ready message (%d bytes) must be at most 1024 bytes and end in ...", len(readyCond.Message))
 			}
 
 			var deployments appsv1.DeploymentList
